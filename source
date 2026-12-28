@@ -1,0 +1,821 @@
+-- V1, Use "-, =, [, ]" to hide and reveal
+-- Right Shift to toggle
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Teams            = game:GetService("Teams")
+local LP               = Players.LocalPlayer
+
+local cfg = {
+    toggleKey       = Enum.KeyCode.RightShift,
+    enabled         = true,
+    maxDistance     = 50000,
+    fontSize        = 14,
+    minBoxHeight    = 16,
+
+    showName        = true,
+    showDistance    = true,
+    showHealthBar   = true,
+    showHealthText  = true,
+    showChakra      = true,
+    showVillage     = true,
+    showEye         = true,
+
+    showOffscreenArrows = true,
+    arrowSize       = 12,
+    arrowMargin     = 26,
+
+    showRoster      = true,
+
+    readInterval    = 0.25,
+    clockOffset     = 0,
+
+    hideVillages    = {},
+
+    villageKeys     = {
+        [Enum.KeyCode.Minus]        = 1,
+        [Enum.KeyCode.Equals]       = 2,
+        [Enum.KeyCode.LeftBracket]  = 3,
+        [Enum.KeyCode.RightBracket] = 4,
+    },
+
+    showBoss         = true,
+    bossFolder       = "SHC_Bosses",
+    bossStyle        = "rainbow",
+    bossRainbowSpeed = 0.35,
+    bossBoxThickness = 2,
+
+    debugEye   = false,
+    debugBoss  = false,
+    debugTeams = true,
+}
+
+local VILLAGE_DEFAULT = {
+    [0] = "Rogue Ninja",
+    [1] = "Leaf", [2] = "Sand", [3] = "Mist", [4] = "Cloud",
+}
+
+local DEFAULT_TO_ID = {
+    ["rogue ninja"] = 0, leaf = 1, sand = 2, mist = 3, cloud = 4,
+}
+
+local function normColorName(s)
+    return string.lower((string.gsub(s, "%s", "")))
+end
+
+local TEAM_COLOR_TO_ID = {
+    crimson     = 1,
+    brightgreen = 2,
+    brightblue  = 3,
+    brown       = 4,
+}
+
+local function teamColor(id, fallback)
+    local names = { [1] = "Crimson", [2] = "BrightGreen", [3] = "BrightBlue", [4] = "Brown" }
+    local ok, c = pcall(function() return Enum.TeamColor[names[id]].Color end)
+    if ok and typeof(c) == "Color3" then
+        return Color3.new(math.min(c.R * 1.35, 1), math.min(c.G * 1.35, 1), math.min(c.B * 1.35, 1))
+    end
+    return fallback
+end
+
+local VILLAGE_COLOR = {
+    [0] = Color3.fromRGB(215, 75, 75),
+    [1] = teamColor(1, Color3.fromRGB(210, 85, 85)),
+    [2] = teamColor(2, Color3.fromRGB(110, 220, 110)),
+    [3] = teamColor(3, Color3.fromRGB(90, 190, 230)),
+    [4] = teamColor(4, Color3.fromRGB(190, 140, 100)),
+    [5] = Color3.fromRGB(200, 160, 120),
+}
+
+local CHAKRA_COLOR = Color3.fromRGB(70, 150, 255)
+local EYE_COLOR    = Color3.fromRGB(215, 190, 255)
+local BOSS_PURPLE  = Color3.fromRGB(170, 90, 255)
+
+local EYE_WORDS = { "Sharingan", "Byakugan", "Rinnegan", "Mangekyo", "Tenseigan", "Jogan" }
+local EYE_SKIP  = { EyesOwned = true, EyeLoadout = true, RecoveredSharingan = true }
+
+local villageName = {}
+for id, n in pairs(VILLAGE_DEFAULT) do villageName[id] = n end
+villageName[0] = "Rogue Ninja"
+
+local function rebuildVillageNames()
+    local squad = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        local tn = p:GetAttribute("TeamName")
+        if type(tn) == "string" and tn ~= "" then squad[tn] = true end
+    end
+
+    local slotHit, colorHit = {}, {}
+
+    for _, t in ipairs(Teams:GetTeams()) do
+        local nm = t.Name
+        if type(nm) == "string" and nm ~= "" and not squad[nm] then
+            local slot = t:GetAttribute("Slot")
+            if type(slot) == "number" and slot >= 1 then
+                slotHit[slot] = nm
+            else
+                local cn = t.TeamColor and t.TeamColor.Name
+                local id = cn and TEAM_COLOR_TO_ID[normColorName(cn)]
+                if id and not colorHit[id] then
+                    colorHit[id] = nm
+                end
+            end
+        end
+    end
+
+    for id = 1, 5 do
+        villageName[id] = slotHit[id] or colorHit[id]
+                          or VILLAGE_DEFAULT[id] or ("Village " .. id)
+    end
+    villageName[0] = "Rogue Ninja"
+end
+
+local function dumpTeams()
+    print("== teams ==")
+    for _, t in ipairs(Teams:GetTeams()) do
+        print(string.format("  %-20s color=%-14s slot=%-5s members=%d",
+            t.Name,
+            (t.TeamColor and t.TeamColor.Name) or "?",
+            tostring(t:GetAttribute("Slot")),
+            #t:GetPlayers()))
+    end
+    for id = 0, 5 do
+        print(string.format("  village[%d] -> %s", id, tostring(villageName[id])))
+    end
+end
+
+local KEY_ORDER = { "Minus", "Equals", "LeftBracket", "RightBracket" }
+
+local function keyNameFor(id)
+    for k, v in pairs(cfg.villageKeys) do
+        if v == id then return k.Name end
+    end
+    return "?"
+end
+
+local function printKeyLegend()
+    local parts = {}
+    for id = 1, 4 do
+        parts[#parts + 1] = string.format("%s %s%s",
+            keyNameFor(id), tostring(villageName[id]),
+            cfg.hideVillages[id] and " (off)" or "")
+    end
+    print("[NC ESP] village keys: " .. table.concat(parts, " | "))
+end
+
+rebuildVillageNames()
+
+
+local ZINDEX_OK = pcall(function()
+    local d = Drawing.new("Square")
+    d.ZIndex = 5
+    assert(d.ZIndex == 5, "ZIndex not honoured")
+    d:Remove()
+end)
+
+local function nowServer()
+    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+    if ok and type(t) == "number" then return t end
+    return os.time()
+end
+
+local function getAttrs(inst)
+    local ok, t = pcall(function() return inst:GetAttributes() end)
+    if ok and type(t) == "table" then return t end
+    return {}
+end
+
+local function eyeWord(key)
+    for _, w in ipairs(EYE_WORDS) do
+        if string.find(key, w, 1, true) then return w end
+    end
+    return nil
+end
+
+local function zBase(dist)
+    return math.clamp(5000 - math.floor(math.clamp(dist, 0, 5000)), 1, 9900)
+end
+
+local function mkSquare(filled)
+    local d = Drawing.new("Square")
+    d.Filled, d.Thickness, d.Visible = filled, 1, false
+    return d
+end
+
+local function mkText()
+    local d = Drawing.new("Text")
+    d.Center, d.Outline, d.OutlineColor = true, true, Color3.new(0, 0, 0)
+    d.Size, d.Color, d.Visible = cfg.fontSize, Color3.new(1, 1, 1), false
+    return d
+end
+
+local function mkTriangle()
+    local ok, d = pcall(function() return Drawing.new("Triangle") end)
+    if not ok or not d then return nil end
+    d.Filled, d.Thickness, d.Visible = true, 1, false
+    return d
+end
+
+local function healthColor(ratio)
+    if ratio > 0.6 then return Color3.fromRGB(80, 220, 90) end
+    if ratio > 0.3 then return Color3.fromRGB(240, 200, 60) end
+    return Color3.fromRGB(240, 70, 70)
+end
+
+local function bossColor()
+    if cfg.bossStyle == "purple" then return BOSS_PURPLE end
+    return Color3.fromHSV((os.clock() * cfg.bossRainbowSpeed) % 1, 0.85, 1)
+end
+
+local function newEntry()
+    local e = {
+        box = mkSquare(false),
+        barBack = mkSquare(true),
+        barFill = mkSquare(true),
+        name = mkText(),
+        health = mkText(),
+        chakra = mkText(),
+        village = mkText(),
+        eye = mkText(),
+        arrowText = mkText(),
+        arrow = mkTriangle(),
+        arrowSq = nil,
+        nextRead = 0,
+        vId = nil, vName = nil, eStr = nil, chakraVal = nil,
+        bCf = nil, bSize = nil,
+        lastDist = 0, alive = false, stamp = -1, warned = false,
+        filtered = false,
+    }
+    if not e.arrow then e.arrowSq = mkSquare(true) end
+
+    e.objs = { e.barBack, e.box, e.barFill, e.name, e.health, e.chakra,
+               e.village, e.eye, e.arrowText }
+    if e.arrow then e.objs[#e.objs + 1] = e.arrow end
+    if e.arrowSq then e.objs[#e.objs + 1] = e.arrowSq end
+    return e
+end
+
+local function hide(e)
+    for _, o in ipairs(e.objs) do o.Visible = false end
+end
+
+local function destroy(e)
+    for _, o in ipairs(e.objs) do o:Remove() end
+end
+
+local function villageColor(id, name)
+    if type(id) == "number" and VILLAGE_COLOR[id] then return VILLAGE_COLOR[id] end
+    local key = tostring(id or name or "?")
+    local h = 0
+    for i = 1, #key do h = (h * 31 + key:byte(i)) % 360 end
+    return Color3.fromHSV(h / 360, 0.75, 1)
+end
+
+local function readVillage(plr, char)
+    local id = char:GetAttribute("Village")
+    if type(id) ~= "number" then id = plr:GetAttribute("VillageId") end
+
+    if type(id) ~= "number" then
+        local rv = plr:GetAttribute("RejoinVillage")
+        if type(rv) == "string" then id = DEFAULT_TO_ID[string.lower(rv)] end
+    end
+
+    if type(id) ~= "number" then return nil, nil end
+    return id, villageName[id] or VILLAGE_DEFAULT[id] or ("Village " .. id)
+end
+
+local function readEye(char)
+    local out, seen = {}, {}
+    local function add(n)
+        n = tostring(n)
+        if n == "" or n == "None" or seen[n] then return end
+        seen[n] = true
+        out[#out + 1] = n
+    end
+
+    local now = nowServer() + cfg.clockOffset
+
+    local eye = char:GetAttribute("Eye")
+    if type(eye) == "string" and eye ~= "None" and eye ~= "" then add(eye) end
+
+    for k, v in pairs(getAttrs(char)) do
+        local w = eyeWord(k)
+        if w and not EYE_SKIP[k] then
+            if type(v) == "number" and v > 0 then
+                if string.find(k, "Until", 1, true) then
+                    if v > now then add(w) end
+                else
+                    add(w)
+                end
+            elseif v == true then
+                add(w)
+            end
+        end
+    end
+
+    if #out == 0 then
+        local owned = char:GetAttribute("EyesOwned")
+        if type(owned) == "string" then
+            for n in owned:gmatch("[^,%s]+") do add(n) end
+        end
+    end
+
+    if #out == 0 then return nil end
+    return table.concat(out, " + ")
+end
+
+local function readChakra(char)
+    local c = char:GetAttribute("Chakra")
+    if type(c) == "number" then return math.floor(c + 0.5) end
+    return nil
+end
+
+local function targetHealth(char, isBoss)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then return hum.Health, math.max(hum.MaxHealth, 1) end
+    if isBoss then
+        local a = getAttrs(char)
+        local h, m = tonumber(a.Health), tonumber(a.MaxHealth)
+        if h then return h, (m and math.max(m, 1)) or math.max(h, 1) end
+        local hv = char:FindFirstChild("Health")
+        if hv and hv:IsA("ValueBase") and type(hv.Value) == "number" then
+            local mv = char:FindFirstChild("MaxHealth")
+            local maxv = (mv and mv:IsA("ValueBase") and type(mv.Value) == "number")
+                         and math.max(mv.Value, 1) or math.max(hv.Value, 1)
+            return hv.Value, maxv
+        end
+    end
+    return nil
+end
+
+local function updateBBox(e, char)
+    local ok, cf, size = pcall(char.GetBoundingBox, char)
+    if ok and cf and size then
+        e.bCf, e.bSize = cf, size
+        return
+    end
+    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    if root then
+        e.bCf, e.bSize = root.CFrame, Vector3.new(3, 6, 3)
+    else
+        e.bCf, e.bSize = nil, nil
+    end
+end
+
+local function distTo(char, camPos)
+    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    if root then return (root.Position - camPos).Magnitude end
+    local ok, cf = pcall(function() return char:GetBoundingBox() end)
+    if ok and cf then return (cf.Position - camPos).Magnitude end
+    return nil
+end
+
+local function bossModels()
+    local out = {}
+    local folder = workspace:FindFirstChild(cfg.bossFolder)
+    if not folder then return out end
+
+    local function take(inst)
+        if inst:IsA("Model") then
+            out[#out + 1] = inst
+        elseif inst:IsA("Folder") then
+            for _, c in ipairs(inst:GetChildren()) do
+                if c:IsA("Model") then out[#out + 1] = c end
+            end
+        end
+    end
+
+    for _, c in ipairs(folder:GetChildren()) do take(c) end
+    return out
+end
+
+local function boxFromCorners(cam, cf, size)
+    local half = size * 0.5
+    local minX, minY = math.huge, math.huge
+    local maxX, maxY = -math.huge, -math.huge
+    local valid = 0
+
+    for _, sx in ipairs({ -1, 1 }) do
+        for _, sy in ipairs({ -1, 1 }) do
+            for _, sz in ipairs({ -1, 1 }) do
+                local world = (cf * CFrame.new(half.X * sx, half.Y * sy, half.Z * sz)).Position
+                local sp = cam:WorldToViewportPoint(world)
+                if sp.Z > 0 then
+                    valid = valid + 1
+                    minX = math.min(minX, sp.X); maxX = math.max(maxX, sp.X)
+                    minY = math.min(minY, sp.Y); maxY = math.max(maxY, sp.Y)
+                end
+            end
+        end
+    end
+
+    if valid < 8 then return nil end
+    local w, h = maxX - minX, maxY - minY
+    if w <= 0 or h <= 0 or w > 6000 then return nil end
+    return minX, minY, w, h
+end
+
+local function boxQuick(cam, cf, size)
+    local up = Vector3.new(0, size.Y * 0.5, 0)
+    local top = cam:WorldToViewportPoint(cf.Position + up)
+    local bot = cam:WorldToViewportPoint(cf.Position - up)
+    if top.Z <= 0 or bot.Z <= 0 then return nil end
+
+    local h = math.abs(bot.Y - top.Y)
+    if h <= 0 then return nil end
+    local w = h * math.clamp(size.X / math.max(size.Y, 0.1), 0.3, 1.5)
+    return top.X - w * 0.5, math.min(top.Y, bot.Y), w, h
+end
+
+local function projectBox(cam, cf, size, dist)
+    dist = tonumber(dist) or 0
+
+    local bx, by, bw, bh
+
+    if dist < 400 then
+        bx, by, bw, bh = boxFromCorners(cam, cf, size)
+    end
+    if not bx then
+        bx, by, bw, bh = boxQuick(cam, cf, size)
+    end
+    if not bx then
+        bx, by, bw, bh = boxFromCorners(cam, cf, size)
+    end
+    if type(bx) ~= "number" or type(by) ~= "number"
+        or type(bw) ~= "number" or type(bh) ~= "number"
+        or bw <= 0 or bh <= 0 then
+        return nil
+    end
+
+    if bh < cfg.minBoxHeight then
+        local cx = bx + bw * 0.5
+        local cy = by + bh * 0.5
+        bh = cfg.minBoxHeight
+        bw = math.max(bw, bh * 0.5)
+        bx, by = cx - bw * 0.5, cy - bh * 0.5
+    end
+    return bx, by, bw, bh
+end
+
+local function drawArrow(e, pos, col, label, cam, vp, zb)
+    local cx, cy = vp.X * 0.5, vp.Y * 0.5
+    local sp = cam:WorldToViewportPoint(pos)
+
+    local dx, dy
+    if sp.Z > 0 then
+        dx, dy = sp.X - cx, sp.Y - cy
+    else
+        dx, dy = cx - sp.X, cy - sp.Y
+    end
+
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len < 1e-3 then dx, dy, len = 0, 1, 1 end
+    local ux, uy = dx / len, dy / len
+
+    local hx, hy = cx - cfg.arrowMargin, cy - cfg.arrowMargin
+    local sx = math.abs(ux) > 1e-6 and hx / math.abs(ux) or math.huge
+    local sy = math.abs(uy) > 1e-6 and hy / math.abs(uy) or math.huge
+    local r = math.min(sx, sy)
+    local tipX, tipY = cx + ux * r, cy + uy * r
+
+    if e.arrow then
+        local baseX, baseY = tipX - ux * cfg.arrowSize, tipY - uy * cfg.arrowSize
+        local px, py = -uy * cfg.arrowSize * 0.55, ux * cfg.arrowSize * 0.55
+        e.arrow.PointA = Vector2.new(tipX, tipY)
+        e.arrow.PointB = Vector2.new(baseX + px, baseY + py)
+        e.arrow.PointC = Vector2.new(baseX - px, baseY - py)
+        e.arrow.Color = col
+        e.arrow.Visible = true
+        if ZINDEX_OK then e.arrow.ZIndex = zb + 2 end
+    elseif e.arrowSq then
+        local s = cfg.arrowSize
+        e.arrowSq.Position = Vector2.new(tipX - s * 0.5, tipY - s * 0.5)
+        e.arrowSq.Size = Vector2.new(s, s)
+        e.arrowSq.Color = col
+        e.arrowSq.Visible = true
+        if ZINDEX_OK then e.arrowSq.ZIndex = zb + 2 end
+    end
+
+    e.arrowText.Text = label
+    e.arrowText.Position = Vector2.new(tipX - ux * (cfg.arrowSize + 18),
+                                       tipY - uy * (cfg.arrowSize + 18))
+    e.arrowText.Color = col
+    e.arrowText.Visible = true
+    if ZINDEX_OK then e.arrowText.ZIndex = zb + 3 end
+end
+
+local rosterObjs = {}
+
+local function updateRoster(rows)
+    table.sort(rows, function(a, b) return a.dist < b.dist end)
+
+    local n = (cfg.showRoster and cfg.enabled) and #rows or 0
+
+    for i = 1, n do
+        local row = rows[i]
+        local d = rosterObjs[i]
+        if not d then
+            d = mkText()
+            d.Center = false
+            rosterObjs[i] = d
+        end
+
+        local s = string.format("%s  %d", row.name, math.floor(row.dist + 0.5))
+        if row.village and row.village ~= "" then
+            s = s .. "  " .. row.village
+        end
+
+        d.Text = s
+        d.Position = Vector2.new(14, 40 + (i - 1) * (cfg.fontSize + 2))
+        d.Color = row.col
+        d.Visible = true
+    end
+
+    for i = n + 1, #rosterObjs do
+        rosterObjs[i].Visible = false
+    end
+end
+
+local function drawTarget(e, char, plr, isBoss, dist, cam, vp)
+    e.lastDist = dist
+    e.filtered = false
+    hide(e)
+
+    local health, maxHealth = targetHealth(char, isBoss)
+    if not health or health <= 0 then
+        e.alive = false
+        return false
+    end
+    e.alive = true
+
+    local now = os.clock()
+    if now >= e.nextRead then
+        e.nextRead = now + cfg.readInterval
+        updateBBox(e, char)
+        if isBoss then
+            e.vId, e.vName, e.eStr, e.chakraVal = nil, nil, nil, nil
+        else
+            e.vId, e.vName = readVillage(plr, char)
+            e.eStr         = readEye(char)
+            e.chakraVal    = readChakra(char)
+        end
+    end
+
+    if not isBoss then
+        if e.vId == nil then
+            e.filtered = true
+            return false
+        end
+        if e.vId ~= 0 and cfg.hideVillages[e.vId] then
+            e.filtered = true
+            return false
+        end
+    end
+
+    local cf, size = e.bCf, e.bSize
+    if not cf then return false end
+
+    local sp = cam:WorldToViewportPoint(cf.Position)
+    local inside = sp.Z > 0
+        and sp.X > 4 and sp.X < vp.X - 4
+        and sp.Y > 4 and sp.Y < vp.Y - 4
+    if not inside then return false end
+
+    local bx, by, bw, bh = projectBox(cam, cf, size, dist)
+    if not bx then return false end
+
+    local col = isBoss and bossColor() or villageColor(e.vId, e.vName)
+    local cx  = bx + bw * 0.5
+    local zb  = zBase(dist)
+
+    e.box.Position  = Vector2.new(bx, by)
+    e.box.Size      = Vector2.new(bw, bh)
+    e.box.Color     = col
+    e.box.Thickness = isBoss and cfg.bossBoxThickness or 1
+    e.box.Visible   = true
+
+    if cfg.showHealthBar then
+        local ratio = math.clamp(health / maxHealth, 0, 1)
+        local barX, barW = bx - 7, 3
+
+        e.barBack.Position = Vector2.new(barX, by)
+        e.barBack.Size     = Vector2.new(barW, bh)
+        e.barBack.Color    = Color3.fromRGB(12, 12, 12)
+        e.barBack.Visible  = true
+
+        if ratio > 0 then
+            e.barFill.Position = Vector2.new(barX, by + bh * (1 - ratio))
+            e.barFill.Size     = Vector2.new(barW, math.max(bh * ratio, 1))
+            e.barFill.Color    = healthColor(ratio)
+            e.barFill.Visible  = true
+        end
+    end
+
+    if cfg.showName then
+        local s = isBoss and char.Name or plr.DisplayName
+        if cfg.showDistance and not isBoss then
+            s = string.format("%s [%d]", s, math.floor(dist + 0.5))
+        end
+        e.name.Text     = s
+        e.name.Position = Vector2.new(cx, by - cfg.fontSize - 6)
+        e.name.Color    = isBoss and col or Color3.new(1, 1, 1)
+        e.name.Visible  = true
+    end
+
+    local y = by + bh + 3
+    local step = cfg.fontSize + 2
+
+    if not isBoss then
+        if cfg.showHealthText then
+            e.health.Text = string.format("%d / %d", math.floor(health), math.floor(maxHealth))
+            e.health.Position = Vector2.new(cx, y)
+            e.health.Color = Color3.new(1, 1, 1)
+            e.health.Visible = true
+            y = y + step
+        end
+
+        if cfg.showChakra and e.chakraVal then
+            e.chakra.Text = tostring(e.chakraVal)
+            e.chakra.Position = Vector2.new(cx, y)
+            e.chakra.Color = CHAKRA_COLOR
+            e.chakra.Visible = true
+            y = y + step
+        end
+
+        if cfg.showVillage and e.vName then
+            e.village.Text = e.vName
+            e.village.Position = Vector2.new(cx, y)
+            e.village.Color = col
+            e.village.Visible = true
+            y = y + step
+        end
+
+        if cfg.showEye and e.eStr then
+            e.eye.Text = e.eStr
+            e.eye.Position = Vector2.new(cx, y)
+            e.eye.Color = EYE_COLOR
+            e.eye.Visible = true
+        end
+    end
+
+    if ZINDEX_OK then
+        e.barBack.ZIndex = zb
+        e.box.ZIndex     = zb + 1
+        e.barFill.ZIndex = zb + 2
+        e.name.ZIndex, e.health.ZIndex     = zb + 3, zb + 3
+        e.chakra.ZIndex, e.village.ZIndex  = zb + 3, zb + 3
+        e.eye.ZIndex = zb + 3
+    end
+
+    return true
+end
+
+local frames = {}
+local targets = {}
+local frameId = 0
+local rosterNext = 0
+local villageNext = 0
+
+local function onFrame()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    local camPos = cam.CFrame.Position
+
+    frameId = frameId + 1
+
+    for id, e in pairs(frames) do
+        if typeof(id) == "Instance" and id.Parent == nil then
+            destroy(e)
+            frames[id] = nil
+        end
+    end
+
+    if not cfg.enabled then
+        for _, e in pairs(frames) do hide(e) end
+        updateRoster({})
+        return
+    end
+
+    table.clear(targets)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character then
+            targets[#targets + 1] = { id = plr, char = plr.Character, plr = plr, isBoss = false }
+        end
+    end
+    if cfg.showBoss then
+        for _, m in ipairs(bossModels()) do
+            targets[#targets + 1] = { id = m, char = m, plr = nil, isBoss = true }
+        end
+    end
+
+    local offList = {}
+    local rows = {}
+
+    for _, t in ipairs(targets) do
+        local e = frames[t.id]
+        if not e then
+            e = newEntry()
+            frames[t.id] = e
+        end
+        e.stamp = frameId
+
+        local dist = distTo(t.char, camPos)
+        if type(dist) ~= "number" then dist = 0 end
+
+        local ok, res = pcall(drawTarget, e, t.char, t.plr, t.isBoss, dist, cam, vp)
+        local onScreen = (ok and res == true) or false
+        if not ok and not e.warned then
+            e.warned = true
+            print(("[NC ESP] draw error on %s: %s"):format(
+                t.isBoss and t.char.Name or t.plr.DisplayName, tostring(res)))
+        end
+
+        if not e.filtered then
+            if not onScreen and e.bCf and cfg.showOffscreenArrows then
+                offList[#offList + 1] = {
+                    e = e, pos = e.bCf.Position, dist = dist,
+                    isBoss = t.isBoss, plr = t.plr, char = t.char,
+                }
+            end
+
+            rows[#rows + 1] = {
+                name = t.isBoss and t.char.Name or t.plr.DisplayName,
+                dist = dist,
+                village = e.vName,
+                col = t.isBoss and bossColor() or villageColor(e.vId, e.vName),
+            }
+        end
+    end
+
+    if cfg.showOffscreenArrows and #offList > 0 then
+        table.sort(offList, function(a, b) return a.dist < b.dist end)
+        for _, o in ipairs(offList) do
+            local col = o.isBoss and bossColor() or villageColor(o.e.vId, o.e.vName)
+            local nm = o.isBoss and o.char.Name or o.plr.DisplayName
+            local label = string.format("%s [%d]", nm, math.floor(o.dist + 0.5))
+            drawArrow(o.e, o.pos, col, label, cam, vp, zBase(o.dist))
+        end
+    end
+
+    for _, e in pairs(frames) do
+        if e.stamp ~= frameId then hide(e) end
+    end
+
+    if os.clock() >= rosterNext then
+        rosterNext = os.clock() + cfg.readInterval
+        updateRoster(rows)
+    end
+
+    if os.clock() >= villageNext then
+        villageNext = os.clock() + 5
+        rebuildVillageNames()
+    end
+end
+
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+
+    if input.KeyCode == cfg.toggleKey then
+        cfg.enabled = not cfg.enabled
+        return
+    end
+
+    local vid = cfg.villageKeys[input.KeyCode]
+    if vid and vid ~= 0 then
+        if cfg.hideVillages[vid] then
+            cfg.hideVillages[vid] = nil
+        else
+            cfg.hideVillages[vid] = true
+        end
+        print(("[NC ESP] %s %s"):format(
+            tostring(villageName[vid]), cfg.hideVillages[vid] and "hidden" or "shown"))
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(plr)
+    local e = frames[plr]
+    if e then destroy(e); frames[plr] = nil end
+    rebuildVillageNames()
+end)
+
+Players.PlayerAdded:Connect(function() rebuildVillageNames() end)
+
+Teams.ChildAdded:Connect(function()
+    rebuildVillageNames()
+    if cfg.debugTeams then dumpTeams() end
+end)
+
+Teams.ChildRemoved:Connect(function()
+    rebuildVillageNames()
+    if cfg.debugTeams then dumpTeams() end
+end)
+
+if cfg.debugTeams then dumpTeams() end
+printKeyLegend()
+
+RunService.RenderStepped:Connect(onFrame)
+
+print("NC ESP loaded. Toggle: " .. cfg.toggleKey.Name)
