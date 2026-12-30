@@ -49,7 +49,164 @@ local cfg = {
     bossStyle        = "rainbow",
     bossRainbowSpeed = 0.35,
     bossBoxThickness = 2,
+
+    -- PingSync anti-cheat bypass
+    bypassEnabled   = true,   -- fire the fake AncestryChanged event when PingSync exists
+    bypassSurgical  = false,  -- true: only fire connections whose closure looks like the
+                              -- anti-cheat's (upvalue names "leaving"/"stopped"). Fewer
+                              -- collateral fires, but the names may not survive obfuscation,
+                              -- in which case nothing gets fired at all.
+    bypassDebug     = false,  -- warn() when the bypass could not be installed
+    bypassTimeout   = 10,
 }
+
+--------------------------------------------------------------------------------
+-- PingSync anti-cheat bypass
+--------------------------------------------------------------------------------
+-- The anti-cheat registers:
+--
+--   localPlayer.AncestryChanged:Connect(function(child, parent)
+--       if not parent then leaving = true; stopped = true end
+--   end)
+--
+-- and its report() returns early while either flag is set. The flags are never
+-- cleared, so firing that event once with (LocalPlayer, nil) silences every
+-- report()-driven detection: metamethod/deepstack/gc/closure/proxy/native-hook
+-- guards, the CoreGui selector scan, DexV2, TimingExplorer, RenderSync removal
+-- and version B's local kickAfter(1).
+--
+-- What it does NOT silence:
+--   * the heartbeat, which keeps running and keeps the server seeing a live
+--     client (intended - stopping it is what gets you flagged as gone)
+--   * version B's ShadowProbe, which writes to the network remote directly and
+--     never goes through report()
+--
+-- Required executor capability: getconnections().
+
+local Bypass = { active = false, fired = 0 }
+
+local BYPASS_UPVALUE_HINTS = { leaving = true, stopped = true }
+
+local function bypassConnections()
+    if type(getconnections) ~= "function" then
+        return nil, "getconnections is not exposed by this executor"
+    end
+    local ok, list = pcall(getconnections, LP.AncestryChanged)
+    if not ok then
+        return nil, "getconnections failed: " .. tostring(list)
+    end
+    if type(list) ~= "table" then
+        return nil, "getconnections returned " .. typeof(list)
+    end
+    return list, nil
+end
+
+local function bypassUpvalueNames(fn)
+    local names = {}
+    if type(fn) ~= "function" then return names end
+
+    local getupv = debug.getupvalue
+    if type(getupv) == "function" then
+        for i = 1, 64 do
+            local ok, n = pcall(getupv, fn, i)
+            if not ok or type(n) ~= "string" then break end
+            names[#names + 1] = n
+        end
+        if #names > 0 then return names end
+    end
+
+    for i = 1, 64 do
+        local ok, n = pcall(debug.info, fn, "u", i)
+        if not ok or type(n) ~= "string" then break end
+        names[#names + 1] = n
+    end
+    return names
+end
+
+local function bypassIsCandidate(conn)
+    local fn = conn.Function
+    if type(fn) ~= "function" and type(getfunction) == "function" then
+        local ok, f = pcall(getfunction, conn)
+        if ok then fn = f end
+    end
+    for _, name in ipairs(bypassUpvalueNames(fn)) do
+        if BYPASS_UPVALUE_HINTS[name] then return true end
+    end
+    return false
+end
+
+local function bypassFire(conn)
+    local fire = conn.Fire
+    if type(fire) ~= "function" then return false end
+    -- Convention from the public snippet: conn.Fire(self, child, parent)
+    if pcall(fire, conn, LP, nil) then return true end
+    -- Fallback for executors that bind self internally
+    if pcall(fire, LP, nil) then return true end
+    return false
+end
+
+local function bypassAttempt()
+    local list, err = bypassConnections()
+    if not list then return nil, err end
+    if #list == 0 then return nil, "no AncestryChanged connections yet" end
+
+    local fired = 0
+    if cfg.bypassSurgical then
+        for _, conn in ipairs(list) do
+            if bypassIsCandidate(conn) and bypassFire(conn) then
+                fired += 1
+            end
+        end
+        if fired == 0 then
+            return nil, "surgical filter matched no connection"
+        end
+    else
+        for _, conn in ipairs(list) do
+            if bypassFire(conn) then fired += 1 end
+        end
+        if fired == 0 then
+            return nil, "no AncestryChanged connection could be fired"
+        end
+    end
+    return fired
+end
+
+local function bypassInstall(timeoutSeconds)
+    local deadline = os.clock() + (timeoutSeconds or 10)
+    while os.clock() < deadline do
+        local fired, err = bypassAttempt()
+        if fired then
+            Bypass.active, Bypass.fired = true, fired
+            return true, fired
+        end
+        if err and err:find("getconnections") then
+            return false, err                      -- executor limitation, retrying is pointless
+        end
+        task.wait(0.25)
+    end
+    return false, "timed out waiting for the anti-cheat's AncestryChanged connection"
+end
+
+-- Fires the moment the game's PingSync remote exists. Runs on its own thread so
+-- the ESP does not wait on it, and so a place without the anti-cheat is a no-op.
+if cfg.bypassEnabled then
+    task.spawn(function()
+        local ping = ReplicatedStorage:FindFirstChild("PingSync")
+        if not ping then
+            local ok, found = pcall(ReplicatedStorage.WaitForChild, ReplicatedStorage, "PingSync", 15)
+            ping = ok and found or nil
+        end
+        if not ping then
+            return
+        end
+        local ok, info = bypassInstall(cfg.bypassTimeout)
+        if not ok and cfg.bypassDebug then
+            warn("[PingSync bypass] " .. tostring(info))
+        end
+    end)
+end
+
+--------------------------------------------------------------------------------
 
 local VILLAGE_DEFAULT = {
     [0] = "Rogue Ninja",
@@ -59,6 +216,8 @@ local VILLAGE_DEFAULT = {
 local DEFAULT_TO_ID = {
     ["rogue ninja"] = 0, leaf = 1, sand = 2, mist = 3, cloud = 4,
 }
+
+local UNKNOWN_COLOR = Color3.fromRGB(200, 200, 200)
 
 local TEAM_COLOR_TO_ID = {
     crimson     = 1,
@@ -264,7 +423,7 @@ if shc then
     end)
 end
 
-local function resolvePos(char, plr)
+local function resolvePos(char, plr, camPos)
     local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
     local modelPos = root and root.Position
     if not modelPos then
@@ -275,24 +434,25 @@ local function resolvePos(char, plr)
 
     local seen = modelSeen[char]
     if not seen then
-        seen = { pos = modelPos, t = os.clock() }
+        seen = { anchor = modelPos, t = os.clock() }
         modelSeen[char] = seen
-    else
-        if (modelPos - seen.pos).Magnitude > 0.5 then seen.t = os.clock() end
-        seen.pos = modelPos
+    elseif (modelPos - seen.anchor).Magnitude > 1.0 then
+        seen.anchor = modelPos
+        seen.t = os.clock()
     end
 
     local modelAge = os.clock() - seen.t
+    local far = camPos and (modelPos - camPos).Magnitude > cfg.farBoxDist
     local cached = plr and farCache[plr.Name]
 
-    if cached and modelAge > cfg.staleAfter then
+    if far and cached and modelAge > cfg.staleAfter then
         local cacheAge = os.clock() - cached.t
-        if cacheAge < modelAge and (cached.pos - modelPos).Magnitude > 2 then
+        if cacheAge < modelAge and (cached.pos - modelPos).Magnitude > 4 then
             return cached.pos, true
         end
     end
 
-    return modelPos, (modelAge > cfg.staleAfter)
+    return modelPos, (far and modelAge > cfg.staleAfter)
 end
 
 local function newEntry()
@@ -333,6 +493,9 @@ end
 
 local function villageColor(id, name)
     if type(id) == "number" and VILLAGE_COLOR[id] then return VILLAGE_COLOR[id] end
+    if type(id) ~= "number" and (type(name) ~= "string" or name == "") then
+        return UNKNOWN_COLOR
+    end
     local key = tostring(id or name or "?")
     local h = 0
     for i = 1, #key do h = (h * 31 + key:byte(i)) % 360 end
@@ -635,22 +798,15 @@ local function drawTarget(e, char, plr, isBoss, dist, cam, vp, pos, stale)
         end
     end
 
-    if not isBoss then
-        if e.vId == nil then
-            e.filtered = true
-            return false
-        end
-        if e.vId ~= 0 and cfg.hideVillages[e.vId] then
-            e.filtered = true
-            return false
-        end
+    if not isBoss and type(e.vId) == "number" and e.vId ~= 0 and cfg.hideVillages[e.vId] then
+        e.filtered = true
+        return false
     end
 
     local cf, size = e.bCf, e.bSize
     if not cf then return false end
 
-    local probe = (pos and CFrame.new(pos)) or cf
-    local sp = cam:WorldToViewportPoint(probe.Position)
+    local sp = cam:WorldToViewportPoint(cf.Position)
     local inside = sp.Z > 0
         and sp.X > 4 and sp.X < vp.X - 4
         and sp.Y > 4 and sp.Y < vp.Y - 4
@@ -797,7 +953,7 @@ local function onFrame()
         end
         e.stamp = frameId
 
-        local pos, stale = resolvePos(t.char, t.plr)
+        local pos, stale = resolvePos(t.char, t.plr, camPos)
         local dist = pos and (pos - camPos).Magnitude or 0
         if dist > cfg.maxDistance then pos = nil end
 
