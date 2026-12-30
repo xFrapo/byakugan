@@ -1,11 +1,9 @@
--- V1, Use "-, =, [, ]" to hide and reveal
--- Right Shift to toggle
-
-local Players          = game:GetService("Players")
-local RunService       = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local Teams            = game:GetService("Teams")
-local LP               = Players.LocalPlayer
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local Teams             = game:GetService("Teams")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LP                = Players.LocalPlayer
 
 local cfg = {
     toggleKey       = Enum.KeyCode.RightShift,
@@ -18,6 +16,7 @@ local cfg = {
     showDistance    = true,
     showHealthBar   = true,
     showHealthText  = true,
+    healthDivisor   = 2,
     showChakra      = true,
     showVillage     = true,
     showEye         = true,
@@ -29,7 +28,12 @@ local cfg = {
     showRoster      = true,
 
     readInterval    = 0.25,
+    farReadInterval = 0.10,
+    farBoxDist      = 300,
     clockOffset     = 0,
+
+    farTrack        = true,
+    staleAfter      = 2.0,
 
     hideVillages    = {},
 
@@ -45,10 +49,6 @@ local cfg = {
     bossStyle        = "rainbow",
     bossRainbowSpeed = 0.35,
     bossBoxThickness = 2,
-
-    debugEye   = false,
-    debugBoss  = false,
-    debugTeams = true,
 }
 
 local VILLAGE_DEFAULT = {
@@ -60,16 +60,16 @@ local DEFAULT_TO_ID = {
     ["rogue ninja"] = 0, leaf = 1, sand = 2, mist = 3, cloud = 4,
 }
 
-local function normColorName(s)
-    return string.lower((string.gsub(s, "%s", "")))
-end
-
 local TEAM_COLOR_TO_ID = {
     crimson     = 1,
     brightgreen = 2,
     brightblue  = 3,
     brown       = 4,
 }
+
+local function normColorName(s)
+    return string.lower((string.gsub(s, "%s", "")))
+end
 
 local function teamColor(id, fallback)
     local names = { [1] = "Crimson", [2] = "BrightGreen", [3] = "BrightBlue", [4] = "Brown" }
@@ -86,7 +86,7 @@ local VILLAGE_COLOR = {
     [2] = teamColor(2, Color3.fromRGB(110, 220, 110)),
     [3] = teamColor(3, Color3.fromRGB(90, 190, 230)),
     [4] = teamColor(4, Color3.fromRGB(190, 140, 100)),
-    [5] = Color3.fromRGB(200, 160, 120),
+    [5] = teamColor(5, Color3.fromRGB(200, 160, 120)),
 }
 
 local CHAKRA_COLOR = Color3.fromRGB(70, 150, 255)
@@ -132,46 +132,12 @@ local function rebuildVillageNames()
     villageName[0] = "Rogue Ninja"
 end
 
-local function dumpTeams()
-    print("== teams ==")
-    for _, t in ipairs(Teams:GetTeams()) do
-        print(string.format("  %-20s color=%-14s slot=%-5s members=%d",
-            t.Name,
-            (t.TeamColor and t.TeamColor.Name) or "?",
-            tostring(t:GetAttribute("Slot")),
-            #t:GetPlayers()))
-    end
-    for id = 0, 5 do
-        print(string.format("  village[%d] -> %s", id, tostring(villageName[id])))
-    end
-end
-
-local KEY_ORDER = { "Minus", "Equals", "LeftBracket", "RightBracket" }
-
-local function keyNameFor(id)
-    for k, v in pairs(cfg.villageKeys) do
-        if v == id then return k.Name end
-    end
-    return "?"
-end
-
-local function printKeyLegend()
-    local parts = {}
-    for id = 1, 4 do
-        parts[#parts + 1] = string.format("%s %s%s",
-            keyNameFor(id), tostring(villageName[id]),
-            cfg.hideVillages[id] and " (off)" or "")
-    end
-    print("[NC ESP] village keys: " .. table.concat(parts, " | "))
-end
-
 rebuildVillageNames()
-
 
 local ZINDEX_OK = pcall(function()
     local d = Drawing.new("Square")
     d.ZIndex = 5
-    assert(d.ZIndex == 5, "ZIndex not honoured")
+    assert(d.ZIndex == 5)
     d:Remove()
 end)
 
@@ -229,6 +195,106 @@ local function bossColor()
     return Color3.fromHSV((os.clock() * cfg.bossRainbowSpeed) % 1, 0.85, 1)
 end
 
+local farCache   = {}
+local modelSeen  = setmetatable({}, { __mode = "k" })
+local hookedRemotes = setmetatable({}, { __mode = "k" })
+
+local FAR_SKIP_FX = {
+    anim = true, proj = true, charge = true, mark = true, flash = true,
+    eye = true, footstep = true, step = true, cast = true, villageSound = true,
+}
+
+local function scanPayload(args)
+    local n = args.n
+    if n < 4 then return end
+
+    local first = args[1]
+    if type(first) == "string" and FAR_SKIP_FX[first] then return end
+
+    local plr
+    for i = 1, n do
+        local v = args[i]
+        if typeof(v) == "Instance" and v:IsA("Model") then
+            local p = Players:GetPlayerFromCharacter(v)
+            if p then plr = p; break end
+        end
+    end
+    if not plr or plr == LP then return end
+
+    local nums = {}
+    for i = 1, n do
+        local v = args[i]
+        if typeof(v) == "number" then nums[#nums + 1] = v end
+    end
+    if #nums < 3 then return end
+
+    for i = 1, #nums - 2 do
+        local x, y, z = nums[i], nums[i + 1], nums[i + 2]
+        local mag = math.max(math.abs(x), math.abs(y), math.abs(z))
+        if mag > 50 and mag < 100000 then
+            farCache[plr.Name] = {
+                pos = Vector3.new(x, y, z),
+                t   = os.clock(),
+            }
+            return
+        end
+    end
+end
+
+local function hookRemote(inst)
+    if hookedRemotes[inst] or not inst:IsA("RemoteEvent") then return end
+    hookedRemotes[inst] = true
+    pcall(function()
+        inst.OnClientEvent:Connect(function(...)
+            if not cfg.farTrack then return end
+            pcall(scanPayload, table.pack(...))
+        end)
+    end)
+end
+
+local shc = ReplicatedStorage:FindFirstChild("SHC")
+shc = shc and shc:FindFirstChild("Remotes")
+
+if shc then
+    for _, d in ipairs(shc:GetDescendants()) do
+        if d:IsA("RemoteEvent") then hookRemote(d) end
+    end
+    shc.DescendantAdded:Connect(function(d)
+        if d:IsA("RemoteEvent") then task.defer(hookRemote, d) end
+    end)
+end
+
+local function resolvePos(char, plr)
+    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    local modelPos = root and root.Position
+    if not modelPos then
+        local ok, cf = pcall(function() return char:GetBoundingBox() end)
+        if ok and cf then modelPos = cf.Position end
+    end
+    if not modelPos then return nil, true end
+
+    local seen = modelSeen[char]
+    if not seen then
+        seen = { pos = modelPos, t = os.clock() }
+        modelSeen[char] = seen
+    else
+        if (modelPos - seen.pos).Magnitude > 0.5 then seen.t = os.clock() end
+        seen.pos = modelPos
+    end
+
+    local modelAge = os.clock() - seen.t
+    local cached = plr and farCache[plr.Name]
+
+    if cached and modelAge > cfg.staleAfter then
+        local cacheAge = os.clock() - cached.t
+        if cacheAge < modelAge and (cached.pos - modelPos).Magnitude > 2 then
+            return cached.pos, true
+        end
+    end
+
+    return modelPos, (modelAge > cfg.staleAfter)
+end
+
 local function newEntry()
     local e = {
         box = mkSquare(false),
@@ -245,7 +311,7 @@ local function newEntry()
         nextRead = 0,
         vId = nil, vName = nil, eStr = nil, chakraVal = nil,
         bCf = nil, bSize = nil,
-        lastDist = 0, alive = false, stamp = -1, warned = false,
+        lastDist = 0, alive = false, stamp = -1,
         filtered = false,
     }
     if not e.arrow then e.arrowSq = mkSquare(true) end
@@ -350,26 +416,30 @@ local function targetHealth(char, isBoss)
     return nil
 end
 
-local function updateBBox(e, char)
+local function updateBBox(e, char, livePos)
+    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    local cam  = workspace.CurrentCamera
+    local far  = false
+    if livePos and cam then
+        far = (livePos - cam.CFrame.Position).Magnitude > cfg.farBoxDist
+    end
+
+    if far and root then
+        e.bCf = root.CFrame
+        if not e.bSize then e.bSize = Vector3.new(3, 6, 3) end
+        return
+    end
+
     local ok, cf, size = pcall(char.GetBoundingBox, char)
     if ok and cf and size then
         e.bCf, e.bSize = cf, size
         return
     end
-    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
     if root then
         e.bCf, e.bSize = root.CFrame, Vector3.new(3, 6, 3)
     else
         e.bCf, e.bSize = nil, nil
     end
-end
-
-local function distTo(char, camPos)
-    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
-    if root then return (root.Position - camPos).Magnitude end
-    local ok, cf = pcall(function() return char:GetBoundingBox() end)
-    if ok and cf then return (cf.Position - camPos).Magnitude end
-    return nil
 end
 
 local function bossModels()
@@ -522,7 +592,8 @@ local function updateRoster(rows)
             rosterObjs[i] = d
         end
 
-        local s = string.format("%s  %d", row.name, math.floor(row.dist + 0.5))
+        local s = string.format("%s  %d%s", row.name, math.floor(row.dist + 0.5),
+            row.stale and "~" or "")
         if row.village and row.village ~= "" then
             s = s .. "  " .. row.village
         end
@@ -538,7 +609,7 @@ local function updateRoster(rows)
     end
 end
 
-local function drawTarget(e, char, plr, isBoss, dist, cam, vp)
+local function drawTarget(e, char, plr, isBoss, dist, cam, vp, pos, stale)
     e.lastDist = dist
     e.filtered = false
     hide(e)
@@ -552,8 +623,9 @@ local function drawTarget(e, char, plr, isBoss, dist, cam, vp)
 
     local now = os.clock()
     if now >= e.nextRead then
-        e.nextRead = now + cfg.readInterval
-        updateBBox(e, char)
+        local interval = (dist > cfg.farBoxDist) and cfg.farReadInterval or cfg.readInterval
+        e.nextRead = now + interval
+        updateBBox(e, char, pos)
         if isBoss then
             e.vId, e.vName, e.eStr, e.chakraVal = nil, nil, nil, nil
         else
@@ -577,7 +649,8 @@ local function drawTarget(e, char, plr, isBoss, dist, cam, vp)
     local cf, size = e.bCf, e.bSize
     if not cf then return false end
 
-    local sp = cam:WorldToViewportPoint(cf.Position)
+    local probe = (pos and CFrame.new(pos)) or cf
+    local sp = cam:WorldToViewportPoint(probe.Position)
     local inside = sp.Z > 0
         and sp.X > 4 and sp.X < vp.X - 4
         and sp.Y > 4 and sp.Y < vp.Y - 4
@@ -616,7 +689,7 @@ local function drawTarget(e, char, plr, isBoss, dist, cam, vp)
     if cfg.showName then
         local s = isBoss and char.Name or plr.DisplayName
         if cfg.showDistance and not isBoss then
-            s = string.format("%s [%d]", s, math.floor(dist + 0.5))
+            s = string.format("%s [%d%s]", s, math.floor(dist + 0.5), stale and "~" or "")
         end
         e.name.Text     = s
         e.name.Position = Vector2.new(cx, by - cfg.fontSize - 6)
@@ -629,7 +702,9 @@ local function drawTarget(e, char, plr, isBoss, dist, cam, vp)
 
     if not isBoss then
         if cfg.showHealthText then
-            e.health.Text = string.format("%d / %d", math.floor(health), math.floor(maxHealth))
+            local div = math.max(cfg.healthDivisor or 1, 1)
+            e.health.Text = string.format("%d / %d",
+                math.floor(health / div), math.floor(maxHealth / div))
             e.health.Position = Vector2.new(cx, y)
             e.health.Color = Color3.new(1, 1, 1)
             e.health.Visible = true
@@ -722,21 +797,17 @@ local function onFrame()
         end
         e.stamp = frameId
 
-        local dist = distTo(t.char, camPos)
-        if type(dist) ~= "number" then dist = 0 end
+        local pos, stale = resolvePos(t.char, t.plr)
+        local dist = pos and (pos - camPos).Magnitude or 0
+        if dist > cfg.maxDistance then pos = nil end
 
-        local ok, res = pcall(drawTarget, e, t.char, t.plr, t.isBoss, dist, cam, vp)
+        local ok, res = pcall(drawTarget, e, t.char, t.plr, t.isBoss, dist, cam, vp, pos, stale)
         local onScreen = (ok and res == true) or false
-        if not ok and not e.warned then
-            e.warned = true
-            print(("[NC ESP] draw error on %s: %s"):format(
-                t.isBoss and t.char.Name or t.plr.DisplayName, tostring(res)))
-        end
 
         if not e.filtered then
-            if not onScreen and e.bCf and cfg.showOffscreenArrows then
+            if not onScreen and cfg.showOffscreenArrows and pos then
                 offList[#offList + 1] = {
-                    e = e, pos = e.bCf.Position, dist = dist,
+                    e = e, pos = pos, dist = dist, stale = stale,
                     isBoss = t.isBoss, plr = t.plr, char = t.char,
                 }
             end
@@ -744,6 +815,7 @@ local function onFrame()
             rows[#rows + 1] = {
                 name = t.isBoss and t.char.Name or t.plr.DisplayName,
                 dist = dist,
+                stale = stale,
                 village = e.vName,
                 col = t.isBoss and bossColor() or villageColor(e.vId, e.vName),
             }
@@ -755,7 +827,8 @@ local function onFrame()
         for _, o in ipairs(offList) do
             local col = o.isBoss and bossColor() or villageColor(o.e.vId, o.e.vName)
             local nm = o.isBoss and o.char.Name or o.plr.DisplayName
-            local label = string.format("%s [%d]", nm, math.floor(o.dist + 0.5))
+            local label = string.format("%s [%d%s]", nm, math.floor(o.dist + 0.5),
+                o.stale and "~" or "")
             drawArrow(o.e, o.pos, col, label, cam, vp, zBase(o.dist))
         end
     end
@@ -790,32 +863,19 @@ UserInputService.InputBegan:Connect(function(input, gp)
         else
             cfg.hideVillages[vid] = true
         end
-        print(("[NC ESP] %s %s"):format(
-            tostring(villageName[vid]), cfg.hideVillages[vid] and "hidden" or "shown"))
     end
 end)
 
 Players.PlayerRemoving:Connect(function(plr)
     local e = frames[plr]
     if e then destroy(e); frames[plr] = nil end
+    farCache[plr.Name] = nil
     rebuildVillageNames()
 end)
 
 Players.PlayerAdded:Connect(function() rebuildVillageNames() end)
 
-Teams.ChildAdded:Connect(function()
-    rebuildVillageNames()
-    if cfg.debugTeams then dumpTeams() end
-end)
-
-Teams.ChildRemoved:Connect(function()
-    rebuildVillageNames()
-    if cfg.debugTeams then dumpTeams() end
-end)
-
-if cfg.debugTeams then dumpTeams() end
-printKeyLegend()
+Teams.ChildAdded:Connect(function() rebuildVillageNames() end)
+Teams.ChildRemoved:Connect(function() rebuildVillageNames() end)
 
 RunService.RenderStepped:Connect(onFrame)
-
-print("NC ESP loaded. Toggle: " .. cfg.toggleKey.Name)
